@@ -1,8 +1,14 @@
+/*This code is supposed to average 20 samples by taking a sample every ms and each time
+ * pressure_get_depth_m is called(every 20ms), it takes the average of the 20 samples. After it is
+ * called everything is reset so 20 new samples are collected
+ */
+
 #include "pressure.h"
 
 #include <zephyr/device.h>
 #include <zephyr/drivers/adc.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/kernel.h>
 
 #include <stdbool.h>
 
@@ -11,6 +17,7 @@ LOG_MODULE_REGISTER(pressure, LOG_LEVEL_DBG);
 static const struct adc_dt_spec adc_channel = ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0);
 
 static int16_t sample_buf;
+/* the value of the ADC reading goes to sample_buf and is accesible there */
 static struct adc_sequence sequence = {
 	.buffer = &sample_buf,
 	.buffer_size = sizeof(sample_buf),
@@ -20,9 +27,14 @@ static struct adc_sequence sequence = {
 static int initial_sample;
 static bool have_initial_sample;
 
-/* Raw readings averaged into one, and how many tries they get */
-#define PRESSURE_SAMPLES   10
-#define PRESSURE_MAX_READS 30
+/* 20 readings, each one is taken each ms */
+#define PRESSURE_SAMPLES 20
+
+K_MUTEX_DEFINE(pressure_lock);
+
+/*Sum so far and how many have been added*/
+static int sample_sum;
+static int sample_count;
 
 /* ADC counts per metre of water, from a linear fit of readings against measured depth */
 #define COUNTS_PER_METER 365.0f
@@ -62,13 +74,15 @@ static int pressure_get_raw(void)
 
 	return sample_buf;
 }
-
+/*This loop now runs only to get the initial value*/
 static int get_raw_averaged_pressure(void)
 {
 	int sum = 0;
 	int good = 0;
+	int pressure_max_reads = 30;
+	int sample_number = 10;
 
-	for (int i = 0; i < PRESSURE_MAX_READS && good < PRESSURE_SAMPLES; i++) {
+	for (int i = 0; i < pressure_max_reads && good < sample_number; i++) {
 		int raw = pressure_get_raw();
 
 		if (raw > 0) {
@@ -77,7 +91,7 @@ static int get_raw_averaged_pressure(void)
 		}
 	}
 
-	return good == PRESSURE_SAMPLES ? sum / good : -EIO;
+	return good == sample_number ? sum / good : -EIO;
 }
 
 static float raw_to_depth(int raw)
@@ -101,17 +115,70 @@ int pressure_reset_reference(void)
 	return 0;
 }
 
+/* Thread to take sample every ms */
+#define PRESSURE_STACK_SIZE 1024
+#define PRESSURE_PRIORITY   5
+
+static void pressure_sample_thread(void *p1, void *p2, void *p3)
+{
+	/*Dont use arguments*/
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+	int64_t next_sample_ms = k_uptime_get();
+
+	while (true) {
+		next_sample_ms += 1;
+
+		if (have_initial_sample) {
+			int raw = pressure_get_raw();
+
+			if (raw > 0) {
+				k_mutex_lock(&pressure_lock, K_FOREVER);
+				if (sample_count < PRESSURE_SAMPLES) {
+					sample_sum += raw;
+					sample_count += 1;
+				}
+				k_mutex_unlock(&pressure_lock);
+			}
+		}
+		/*Checks if reading is ahead or behind. If still ahead, then it sleeps until next ms
+		 * otherwise the next_sample_ms=current time
+		 */
+		int64_t now_ms = k_uptime_get();
+
+		if (next_sample_ms > now_ms) {
+			k_sleep(K_MSEC((int32_t)(next_sample_ms - now_ms)));
+		} else {
+			next_sample_ms = now_ms;
+		}
+	}
+}
+/*Creates and starts thread*/
+K_THREAD_DEFINE(pressure_tid, PRESSURE_STACK_SIZE, pressure_sample_thread, NULL, NULL, NULL,
+		PRESSURE_PRIORITY, 0, 0);
+
 int pressure_get_depth_m(float *depth_m)
 {
-	if (!have_initial_sample) {
+	if (!have_initial_sample || depth_m == NULL) {
 		return -EIO;
 	}
 
-	int raw = get_raw_averaged_pressure();
+	int sum_copy = 0;
+	int count_copy = 0;
 
-	if (raw < 0) {
-		return -EIO;
+	k_mutex_lock(&pressure_lock, K_FOREVER);
+	sum_copy = sample_sum;
+	count_copy = sample_count;
+	sample_sum = 0;
+	sample_count = 0;
+	k_mutex_unlock(&pressure_lock);
+
+	if (count_copy <= 0) {
+		return -EAGAIN;
 	}
-	*depth_m = raw_to_depth(raw);
+
+	int avg_raw = sum_copy / count_copy;
+	*depth_m = raw_to_depth(avg_raw);
 	return 0;
 }

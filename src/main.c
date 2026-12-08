@@ -21,7 +21,8 @@ BUILD_ASSERT(PROTOCOL_NUM_THRUSTERS == NUM_THRUSTERS,
 	     "Number of thrusters in protocol and overlay must match");
 
 /* Time between state frames to the host [ms] */
-static const int64_t STATE_PERIOD_MS = 100;
+/* Changed to take send STATE at 50 hz instead of 10 hz*/
+static const int64_t STATE_PERIOD_MS = 20;
 
 static const struct device *usb_device = DEVICE_DT_GET(DT_NODELABEL(cdc_acm_uart0));
 
